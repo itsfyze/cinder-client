@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "cinder",
+  "version": "${version}",
+  "name": "Cinder 1.5.4",
+  "description": "Cinder client for Minecraft 1.21.11 (Fabric).",
+  "authors": ["itsfyze"],
+  "contact": {"sources": "https://github.com/itsfyze/cinder-client"},
+  "license": "GPL-3.0-or-later",
+  "environment": "client",
+  "icon": "assets/cinder/branding/mod_icon.png",
+  "mixins": ["cinder.mixins.json"],
+  "entrypoints": {"client":["dev.cinder.fabric.CinderClient"]},
+  "custom": {"badoptimizations:cache_hooks": {"lightmap": "dev.cinder.fabric.effects.LightmapCacheHook"}},
+  "depends": {"fabricloader":">=0.18.2","fabric-api":">=0.141.6","minecraft":"1.21.11","java":">=21"}
+}
+
+

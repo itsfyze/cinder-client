@@ -1,0 +1,365 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.LinkOption
+import java.nio.file.AtomicMoveNotSupportedException
+import java.util.zip.ZipFile
+plugins { id 'fabric-loom' version '1.16.1' }
+group = 'dev.cinder'
+version = providers.gradleProperty('cinderVersion').get()
+// Keep every archived JAR in the historical build/libs and build/devlibs folders.
+layout.buildDirectory.set(layout.projectDirectory.dir('build/cinder-release'))
+repositories { mavenCentral() }
+def kotlinLibs = new File(gradle.gradleHomeDir, 'lib')
+def kotlinStdlib = files(new File(kotlinLibs, 'kotlin-stdlib-2.3.20.jar'))
+dependencies {
+    minecraft 'com.mojang:minecraft:1.21.11'
+    mappings 'net.fabricmc:yarn:1.21.11+build.3:v2'
+    modImplementation 'net.fabricmc:fabric-loader:0.18.2'
+    modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.6+1.21.11'
+    implementation kotlinStdlib
+    if (project.hasProperty("cinderTestSodium")) modRuntimeOnly files(project.property("cinderTestSodium"))
+
+}
+java { toolchain.languageVersion = JavaLanguageVersion.of(21); withSourcesJar() }
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+tasks.withType(JavaCompile).configureEach { options.release = 21 }
+// This tree ships the complete client entry point in src/release.
+def cinderRelease = project.hasProperty('cinderRelease') || !file('src/main/kotlin/dev/cinder/fabric/CinderClient.kt').isFile()
+def kotlinOutput = layout.buildDirectory.dir(cinderRelease ? 'classes/kotlin/release' : 'classes/kotlin/main')
+def kotlinSources = fileTree('src/main/kotlin') {
+    include '**/*.kt'
+    if (cinderRelease) {
+        exclude '**/CinderClient.kt', '**/CinderClickGui.kt', '**/CinderFriendsScreen.kt', '**/CinderHudEditor.kt', '**/*Smoke.kt'
+    }
+}
+if (cinderRelease) kotlinSources += fileTree('src/release/kotlin') { include '**/*.kt' }
+tasks.register('compileCinderKotlin', JavaExec) {
+    dependsOn compileJava
+    inputs.files kotlinSources, sourceSets.main.compileClasspath, compileJava.destinationDirectory
+    inputs.property 'cinderRelease', cinderRelease
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    outputs.dir kotlinOutput
+    classpath = fileTree(kotlinLibs) { include '*.jar' }
+    mainClass = 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'
+    doFirst {
+        if (!kotlinStdlib.singleFile.isFile()) throw new GradleException('Pinned Gradle Kotlin stdlib 2.3.20 is missing')
+        args = ['-no-stdlib', '-no-reflect', '-jvm-target', '21', '-classpath',
+                files(sourceSets.main.compileClasspath, compileJava.destinationDirectory).asPath,
+                '-d', kotlinOutput.get().asFile.absolutePath] + kotlinSources.files.sort { a, b -> a.absolutePath <=> b.absolutePath }.collect { it.absolutePath }
+    }
+}
+sourceSets.main.output.dir(kotlinOutput, builtBy: tasks.named('compileCinderKotlin'))
+tasks.named('classes') { dependsOn 'compileCinderKotlin' }
+tasks.named('sourcesJar') {
+    exclude 'assets/cinder/font/gilroy.otf', 'cinder-dropdown.mixins.json'
+    from('src/main/kotlin') {
+        if (cinderRelease) exclude '**/CinderClient.kt', '**/CinderClickGui.kt', '**/CinderFriendsScreen.kt', '**/CinderHudEditor.kt', '**/*Smoke.kt'
+    }
+    if (cinderRelease) {
+        from('src/release/kotlin')
+        from('src/release/java')
+        eachFile {
+            if (it.file.toPath().startsWith(file('src/main/java').toPath())
+                    && it.name == 'CinderLoadingCaptureMixin.java') it.exclude()
+        }
+    }
+}
+processResources {
+    exclude 'assets/cinder/font/gilroy.otf', 'cinder-dropdown.mixins.json'
+    inputs.property 'release', cinderRelease; inputs.property 'version', project.version; filesMatching('fabric.mod.json') { expand version: project.version }
+    def guiStyle = providers.gradleProperty('cinderGuiStyle').getOrElse('classic')
+    inputs.property 'guiStyle', guiStyle
+    doLast { new File(it.destinationDir, 'cinder-gui-style.txt').text = guiStyle }
+}
+
+// Only the disposable staging tree may be cleaned. Reject redirects to another directory.
+tasks.register('checkReleaseDirectory') {
+    doLast {
+        def stage = layout.buildDirectory.get().asFile
+        if (stage.canonicalFile != new File(projectDir.canonicalFile, 'build/cinder-release')) {
+            throw new GradleException("Unexpected staging directory: $stage")
+        }
+    }
+}
+tasks.matching { it.name in ['clean', 'jar', 'sourcesJar', 'remapJar', 'remapSourcesJar'] }.configureEach {
+    dependsOn tasks.named('checkReleaseDirectory')
+}
+
+tasks.named('jar') {
+    doFirst {
+        ['third-party/meteor-rejects/GPL-3.0.txt', 'docs/THIRD_PARTY_NOTICES.md',
+         'third-party/roboto-font/APACHE-2.0.txt', 'third-party/roboto-font/NOTICE.txt',
+         'third-party/kotlin-stdlib/LICENSE.txt', 'third-party/lwjgl/LICENSE.md'].each { path ->
+            if (!file(path).isFile()) throw new GradleException("Missing release notice $path")
+        }
+        def parser = new groovy.json.JsonSlurper()
+        def metadata = parser.parse(file('src/main/resources/fabric.mod.json'))
+        def registered = new HashSet<String>()
+        def classRoot = tasks.named('compileJava').get().destinationDirectory.get().asFile
+        (metadata.mixins ?: []).each { declaration ->
+            def configName = declaration instanceof String ? declaration : declaration.config
+            def config = parser.parse(file('src/main/resources/' + configName))
+            ['mixins', 'client', 'server'].collectMany { config[it] ?: [] }.each { mixin ->
+                def relative = config.package.replace('.', '/') + '/' + mixin.replace('.', '/') + '.class'
+                if (!registered.add(relative)) throw new GradleException('Duplicate Cinder Mixin registration: ' + mixin)
+                if (!new File(classRoot, relative).isFile() && !new File(kotlinOutput.get().asFile, relative).isFile())
+                    throw new GradleException('Registered Cinder Mixin has no compiled class: ' + mixin)
+            }
+        }
+    }
+    from({ zipTree(kotlinStdlib.singleFile) }) {
+        exclude 'META-INF/MANIFEST.MF', 'META-INF/versions/**', 'module-info.class'
+    }
+    from('third-party/meteor-rejects/GPL-3.0.txt') { into 'META-INF/licenses/meteor-rejects' }
+    from('docs/THIRD_PARTY_NOTICES.md') { into 'META-INF/licenses' }
+    from('third-party/roboto-font/APACHE-2.0.txt') { into 'META-INF/licenses/roboto-font' }
+    from('third-party/roboto-font/NOTICE.txt') { into 'META-INF/licenses/roboto-font' }
+    from('third-party/kotlin-stdlib/LICENSE.txt') { into 'META-INF/licenses/kotlin-stdlib' }
+    from('third-party/lwjgl/LICENSE.md') { into 'META-INF/licenses/lwjgl' }
+}
+
+tasks.register('stageCinder') {
+    dependsOn 'build'
+    doLast {
+        def jar = tasks.named('remapJar').get().archiveFile.get().asFile
+        def output = file("Cinder ${project.version}.jar").toPath()
+        def files = Files
+        def copy = StandardCopyOption
+        def noLinks = LinkOption.NOFOLLOW_LINKS
+        new ZipFile(jar).withCloseable { zip ->
+            ['fabric.mod.json', 'cinder.mixins.json', 'dev/cinder/fabric/CinderClient.class'].each { path ->
+                if (!zip.getEntry(path)) throw new GradleException("Incomplete release JAR: $path")
+            }
+        }
+        if (files.exists(output, noLinks)) {
+            if (!files.isRegularFile(output, noLinks)) throw new GradleException("Unsafe output $output")
+            if (files.mismatch(jar.toPath(), output) == -1L) {
+                logger.lifecycle("Verified $output")
+                return
+            }
+            def backups = file('release-backups').toPath()
+            if (files.isSymbolicLink(backups)) throw new GradleException("Unsafe backup directory $backups")
+            files.createDirectories(backups)
+            def previous = files.createTempFile(backups, "Cinder-${project.version}-", '.jar')
+            files.copy(output, previous, copy.REPLACE_EXISTING)
+            if (files.mismatch(output, previous) != -1L) throw new GradleException("Failed to preserve $output")
+            logger.lifecycle("Preserved previous release at $previous")
+        }
+        def temp = files.createTempFile(output.parent, '.cinder-', '.tmp')
+        try {
+            files.copy(jar.toPath(), temp, copy.REPLACE_EXISTING)
+            if (files.mismatch(jar.toPath(), temp) != -1L) throw new GradleException('Staging copy failed')
+            try {
+                files.move(temp, output, copy.ATOMIC_MOVE, copy.REPLACE_EXISTING)
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                files.move(temp, output, copy.REPLACE_EXISTING)
+            }
+        } finally {
+            files.deleteIfExists(temp)
+        }
+        logger.lifecycle("Built $output")
+    }
+}
+
+tasks.register('coreCheck', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.cinder.fabric.CoreCheck'
+    args layout.buildDirectory.file('checks/core.json').get().asFile.absolutePath
+}
+tasks.register('profileCheck', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.cinder.fabric.CinderProfileCheck'
+    providers.gradleProperty('cinderProfileFixtures').orNull?.with { args it }
+    providers.gradleProperty('cinderRecoveryFixture').orNull?.with { systemProperty 'cinder.recoveryFixture', it }
+}
+tasks.register('caveGeometryCheck', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.cinder.basefinding.cave.CaveGeometryCheck'
+}
+tasks.register('docsCheck', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.cinder.fabric.DocumentationCheck'
+    args layout.buildDirectory.file('checks/documentation.json').get().asFile.absolutePath
+}
+tasks.register('updateVersionCheck', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.cinder.fabric.UpdateVersionCheck'
+}
+tasks.register('nanoVgNativeLoadCheck', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.cinder.fabric.NanoVgNativeLoadCheck'
+}
+tasks.named('check') { dependsOn 'coreCheck', 'profileCheck', 'caveGeometryCheck', 'docsCheck', 'updateVersionCheck', 'nanoVgNativeLoadCheck' }
+if (project.hasProperty('cinderConfigSmoke')) {
+    loom.runs.client.runDir providers.gradleProperty('cinderAuditRunDir').getOrElse('run-config-beta2')
+    loom.runs.client.vmArg '-Dcinder.configSmoke=' + project.property('cinderConfigSmoke')
+    loom.runs.client.programArgs '--width', providers.gradleProperty('cinderAuditWidth').getOrElse('1280'),
+        '--height', providers.gradleProperty('cinderAuditHeight').getOrElse('960')
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+if (project.hasProperty('cinderDustSmoke')) {
+    loom.runs.client.runDir 'run-wind-dust-smoke'
+    loom.runs.client.vmArg '-Dcinder.dustSmoke=true'
+    loom.runs.client.programArgs '--width', '1280', '--height', '720'
+}
+if (project.hasProperty('cinderTitlePreview')) {
+    loom.runs.client.runDir 'run-title-smoke'
+    loom.runs.client.vmArg '-Dcinder.captureTitle=true'
+    loom.runs.client.vmArg '-Dcinder.previewOnly=true'
+    loom.runs.client.vmArg '-Dcinder.captureLoading=true'
+    loom.runs.client.programArgs '--width', '1280', '--height', '720'
+}
+if (project.hasProperty('cinderTitleInteractive')) {
+    loom.runs.client.runDir 'run-title-smoke'
+    loom.runs.client.programArgs '--width', '1280', '--height', '720'
+}
+if (project.hasProperty('cinderTitleSmoke')) {
+    loom.runs.client.runDir 'run-title-smoke'
+    loom.runs.client.vmArg '-Dcinder.titleSmoke=true'
+}
+if (project.hasProperty('cinderSmoke')) {
+    loom.runs.client.runDir 'run-gui-smoke'
+    loom.runs.client.vmArg '-Dcinder.smoke=true'
+    if (project.hasProperty('cinderGuiScale')) {
+        loom.runs.client.programArgs '--width', '1920', '--height', '1080'
+        loom.runs.client.vmArg '-Dcinder.expectedScale=' + project.property('cinderGuiScale')
+    }
+}
+tasks.named("test") { failOnNoDiscoveredTests = false }
+
+
+
+if (project.hasProperty('cinderWorldSmoke')) {
+    loom.runs.client.runDir 'run-world-smoke'
+    loom.runs.client.vmArg '-Dcinder.worldSmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+
+
+if (project.hasProperty('cinderParticleSmoke')) {
+    loom.runs.client.runDir 'run-world-smoke'
+    loom.runs.client.vmArg '-Dcinder.particleSmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+if (project.hasProperty('cinderRecoverySmoke')) {
+    loom.runs.client.runDir providers.gradleProperty('cinderAuditRunDir').getOrElse('run-world-smoke')
+    loom.runs.client.vmArg '-Dcinder.recoverySmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+if (project.hasProperty('cinderCosmeticsSmoke')) {
+    loom.runs.client.runDir providers.gradleProperty('cinderAuditRunDir').getOrElse('run-cosmetics-smoke')
+    loom.runs.client.vmArg '-Dcinder.cosmeticsSmoke=' + project.property('cinderCosmeticsSmoke')
+    loom.runs.client.programArgs '--width', '1280', '--height', '960'
+    if (project.property('cinderCosmeticsSmoke') == 'visual4-teleport') {
+        loom.runs.client.programArgs '--username', 'CinderVisualQA', '--quickPlayMultiplayer', '127.0.0.1:25734'
+    } else {
+        loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+    }
+}
+
+if (project.hasProperty('cinderInspectSmoke')) {
+    loom.runs.client.runDir providers.gradleProperty('cinderAuditRunDir').getOrElse('run-inspect-smoke')
+    loom.runs.client.vmArg '-Dcinder.inspectSmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+if (project.hasProperty('cinderAnimationMatrix')) {
+    loom.runs.client.runDir providers.gradleProperty('cinderAuditRunDir').getOrElse('run-animation-matrix')
+    loom.runs.client.vmArg '-Dcinder.animationMatrix=' + project.property('cinderAnimationMatrix')
+    loom.runs.client.programArgs '--width', '1280', '--height', '960', '--quickPlaySingleplayer', 'Cinder Regression'
+}
+if (project.hasProperty('cinderAirSwingSmoke')) {
+    loom.runs.client.runDir 'run-inspect-smoke'
+    loom.runs.client.vmArg '-Dcinder.airSwingSmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+if (project.hasProperty('cinderMiddleClickFriendsSmoke')) {
+    loom.runs.client.runDir 'run-friends-click-smoke'
+    loom.runs.client.vmArg '-Dcinder.middleClickFriendsSmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+if (project.hasProperty('cinderTransitionSmoke')) {
+    loom.runs.client.runDir providers.gradleProperty('cinderAuditRunDir').getOrElse('run-transition-smoke')
+    loom.runs.client.vmArg '-Dcinder.transitionSmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+if (project.hasProperty('cinderServerPlacementSmoke')) {
+    loom.runs.client.runDir 'run-transition-smoke'
+    loom.runs.client.vmArg '-Dcinder.serverPlacementSmoke=true'
+    loom.runs.client.programArgs '--quickPlaySingleplayer', 'Cinder Regression'
+}
+
+if (project.hasProperty('cinderDedicatedSmoke')) {
+    loom.runs.server.runDir 'run-dedicated-part2b'
+    loom.runs.server.programArg 'nogui'
+    loom.runs.client.runDir 'run-dedicated-client'
+    loom.runs.client.vmArg '-Dcinder.dedicatedSmoke=true'
+    loom.runs.client.programArgs '--username', 'CinderTester', '--quickPlayMultiplayer', '127.0.0.1:25586'
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+if (project.hasProperty('cinderConnectScreenSmoke')) {
+    loom.runs.client.runDir 'run-connect-smoke'
+    loom.runs.client.vmArg '-Dcinder.captureConnect=true'
+    loom.runs.client.programArgs '--quickPlayMultiplayer', '127.0.0.1:25587'
+}
+
+if (project.hasProperty('cinderMultiplayerFriendsSmoke')) {
+    loom.runs.server.runDir 'run-dedicated-part2b'
+    loom.runs.server.programArg 'nogui'
+    loom.runs.client.runDir 'run-friends-multiplayer-smoke'
+    loom.runs.client.vmArg '-Dcinder.multiplayerFriendsSmoke=true'
+    loom.runs.client.programArgs '--username', 'CinderFriendTest', '--quickPlayMultiplayer', '127.0.0.1:25586'
+}
+
+// Exclude development/test harnesses from the distributed binary only.
+if (cinderRelease) {
+    tasks.named('jar') {
+        exclude 'dev/cinder/fabric/*Smoke*.class'
+        exclude 'dev/cinder/fabric/mixin/CinderLoadingCaptureMixin.class'
+    }
+}
+
+if (cinderRelease) {
+    tasks.named('compileJava') {
+        source = files(
+            fileTree('src/main/java') {
+                exclude '**/CinderLoadingCaptureMixin.java'
+            },
+            fileTree('src/release/java') { include '**/*.java' }
+        )
+    }
+    tasks.named('compileCinderKotlin') {
+        doFirst {
+            delete(kotlinOutput.get().asFile)
+            mkdir(kotlinOutput.get().asFile)
+        }
+    }
+}

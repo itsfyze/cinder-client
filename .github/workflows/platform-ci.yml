@@ -1,0 +1,64 @@
+name: Cinder platform CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-native-load:
+    name: ${{ matrix.os }} / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+          - os: macos-15
+            arch: arm64
+          - os: windows-2025
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build and run checks
+        shell: bash
+        run: ./gradlew --no-daemon -PcinderRelease clean check remapJar
+      - name: Verify the universal JAR payload
+        shell: python
+        run: |
+          import glob
+          import zipfile
+
+          jars = glob.glob('build/cinder-release/libs/Cinder-Fabric-1.21.11-1.5.4.jar')
+          if len(jars) != 1:
+              raise SystemExit(f'Expected one release JAR, found {len(jars)}')
+          required = [
+              'windows/x64/org/lwjgl/nanovg/lwjgl_nanovg.dll',
+              'windows/arm64/org/lwjgl/nanovg/lwjgl_nanovg.dll',
+              'linux/x64/org/lwjgl/nanovg/liblwjgl_nanovg.so',
+              'linux/arm64/org/lwjgl/nanovg/liblwjgl_nanovg.so',
+              'macos/x64/org/lwjgl/nanovg/liblwjgl_nanovg.dylib',
+              'macos/arm64/org/lwjgl/nanovg/liblwjgl_nanovg.dylib',
+              'META-INF/licenses/lwjgl/LICENSE.md',
+          ]
+          with zipfile.ZipFile(jars[0]) as jar:
+              missing = [name for name in required if name not in jar.namelist()]
+          if missing:
+              raise SystemExit('Missing JAR entries: ' + ', '.join(missing))
+          print('Universal JAR contains all six native variants and the LWJGL license.')

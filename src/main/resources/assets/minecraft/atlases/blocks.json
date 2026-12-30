@@ -1,0 +1,6 @@
+{
+  "sources": [
+    {"type":"minecraft:single","resource":"cinder:block/placed_fire_0"},
+    {"type":"minecraft:single","resource":"cinder:block/placed_fire_1"}
+  ]
+}

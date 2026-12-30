@@ -1,0 +1,5 @@
+Roboto Regular typeface (Google / Android Open Source Project)
+Licensed under Apache License, Version 2.0.
+Original project: https://github.com/googlefonts/roboto-2
+Cinder uses this font for the Beta interface and multiplayer connection text.
+Full license: APACHE-2.0.txt (also bundled in the release JAR).
