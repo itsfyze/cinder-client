@@ -38,7 +38,7 @@ jobs:
           java-version: '21'
       - name: Build and run checks
         shell: bash
-        run: ./gradlew --no-daemon -PcinderRelease clean check remapJar
+        run: bash ./gradlew --no-daemon -PcinderRelease clean check remapJar
       - name: Verify the universal JAR payload
         shell: python
         run: |
