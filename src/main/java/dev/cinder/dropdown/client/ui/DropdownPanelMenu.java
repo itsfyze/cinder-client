@@ -889,7 +889,8 @@ final class DropdownPanelMenu {
       font.computeFloat("Cinder Updates", x0 + 14.0F, y0 + 22.0F, 14.0F, palette.computeInt16(), w - 28.0F);
       String installed = CinderUpdates.currentVersion();
       font.computeFloat(
-         "Installed " + (installed.isBlank() ? "unknown" : installed) + " · " + CinderUpdates.statusText(),
+         "Installed " + (installed.isBlank() ? "unknown" : installed) + " · " + CinderUpdates.statusText()
+            + " · " + CinderUpdates.platformLabel(),
          x0 + 14.0F,
          y0 + 40.0F,
          11.5F,
@@ -932,7 +933,7 @@ final class DropdownPanelMenu {
       }
 
       font.update3();
-      String[] labels = new String[]{"Check now", "Automatic: " + (CinderUpdates.automatic() ? "On" : "Off"), "Open release page"};
+      String[] labels = new String[]{"Check now", "Automatic: " + (CinderUpdates.automatic() ? "On" : "Off"), CinderUpdates.downloadActionLabel()};
 
       for (int i = 0; i < 3; i++) {
          float bx = row[0] + 14.0F + i * (row[2] + 8.0F);

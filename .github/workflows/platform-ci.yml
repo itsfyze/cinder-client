@@ -38,17 +38,16 @@ jobs:
           java-version: '21'
       - name: Build and run checks
         shell: bash
-        run: bash ./gradlew --no-daemon -PcinderRelease clean check remapJar
+        run: bash ./gradlew --no-daemon -PcinderRelease clean check remapJar platformJars
       - name: Verify the universal JAR payload
         shell: python
         run: |
-          import glob
+          from pathlib import Path
           import zipfile
 
-          jars = glob.glob('build/cinder-release/libs/Cinder-Fabric-1.21.11-1.5.4.jar')
-          if len(jars) != 1:
-              raise SystemExit(f'Expected one release JAR, found {len(jars)}')
-          required = [
+          build = Path('build/cinder-release')
+          universal = build / 'libs' / 'Cinder-Fabric-1.21.11-1.5.4.jar'
+          all_native = [
               'windows/x64/org/lwjgl/nanovg/lwjgl_nanovg.dll',
               'windows/arm64/org/lwjgl/nanovg/lwjgl_nanovg.dll',
               'linux/x64/org/lwjgl/nanovg/liblwjgl_nanovg.so',
@@ -57,8 +56,21 @@ jobs:
               'macos/arm64/org/lwjgl/nanovg/liblwjgl_nanovg.dylib',
               'META-INF/licenses/lwjgl/LICENSE.md',
           ]
-          with zipfile.ZipFile(jars[0]) as jar:
-              missing = [name for name in required if name not in jar.namelist()]
+          with zipfile.ZipFile(universal) as jar:
+              universal_entries = set(jar.namelist())
+          missing = [name for name in all_native if name not in universal_entries]
           if missing:
-              raise SystemExit('Missing JAR entries: ' + ', '.join(missing))
-          print('Universal JAR contains all six native variants and the LWJGL license.')
+              raise SystemExit('Missing universal JAR entries: ' + ', '.join(missing))
+          for platform in ('windows', 'linux', 'macos'):
+              package = build / 'platform-jars' / f'Cinder-Fabric-1.21.11-1.5.4-{platform}.jar'
+              with zipfile.ZipFile(package) as jar:
+                  entries = set(jar.namelist())
+              if 'fabric.mod.json' not in entries or 'META-INF/licenses/lwjgl/LICENSE.md' not in entries:
+                  raise SystemExit(f'{package.name}: missing mod metadata or license')
+              included = {entry for entry in entries if entry.split('/', 1)[0] in ('windows', 'linux', 'macos')}
+              wrong = [entry for entry in included if entry.split('/', 1)[0] != platform]
+              expected = [entry for entry in all_native if entry.startswith(platform + '/')]
+              absent = [entry for entry in expected if entry not in included]
+              if wrong or absent:
+                  raise SystemExit(f'{package.name}: wrong-platform natives={wrong}, missing={absent}')
+          print('Universal JAR and Windows/Linux/macOS JAR variants passed payload checks.')

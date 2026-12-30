@@ -121,6 +121,26 @@ tasks.named('jar') {
     from('third-party/lwjgl/LICENSE.md') { into 'META-INF/licenses/lwjgl' }
 }
 
+def cinderNativePlatforms = ['windows', 'linux', 'macos']
+def cinderPlatformJarTasks = cinderNativePlatforms.collect { platform ->
+    tasks.register("${platform}PlatformJar", Zip) {
+        dependsOn 'remapJar'
+        archiveBaseName.set('Cinder-Fabric-1.21.11')
+        archiveVersion.set(project.version.toString())
+        archiveClassifier.set(platform)
+        archiveExtension.set('jar')
+        destinationDirectory.set(layout.buildDirectory.dir('platform-jars'))
+        from({ zipTree(tasks.named('remapJar').get().archiveFile.get().asFile) }) {
+            includeEmptyDirs = false
+            exclude { details ->
+                def firstPath = details.path.tokenize('/').first()
+                firstPath in cinderNativePlatforms && firstPath != platform
+            }
+        }
+    }
+}
+tasks.register('platformJars') { dependsOn cinderPlatformJarTasks }
+
 tasks.register('stageCinder') {
     dependsOn 'build'
     doLast {
@@ -198,7 +218,12 @@ tasks.register('nanoVgNativeLoadCheck', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'dev.cinder.fabric.NanoVgNativeLoadCheck'
 }
-tasks.named('check') { dependsOn 'coreCheck', 'profileCheck', 'caveGeometryCheck', 'docsCheck', 'updateVersionCheck', 'nanoVgNativeLoadCheck' }
+tasks.register('platformAssetCheck', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.cinder.fabric.update.PlatformAssetCheck'
+}
+tasks.named('check') { dependsOn 'coreCheck', 'profileCheck', 'caveGeometryCheck', 'docsCheck', 'updateVersionCheck', 'nanoVgNativeLoadCheck', 'platformAssetCheck' }
 if (project.hasProperty('cinderConfigSmoke')) {
     loom.runs.client.runDir providers.gradleProperty('cinderAuditRunDir').getOrElse('run-config-beta2')
     loom.runs.client.vmArg '-Dcinder.configSmoke=' + project.property('cinderConfigSmoke')

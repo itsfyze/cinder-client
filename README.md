@@ -17,4 +17,6 @@ sh ./gradlew --no-daemon -PcinderRelease clean build stageCinder
 
 The first command is for Windows PowerShell. The second is for Linux and macOS. If the wrapper file has no executable bit, invoking it through `sh` works without changing permissions.
 
-The build writes `Cinder 1.5.4.jar` in the project directory. The Fabric target is Minecraft 1.21.11 and Java 21. The JAR bundles LWJGL NanoVG natives for Windows, Linux, and macOS on x64 and ARM64; runtime support still needs testing on each operating system.
+The build writes `Cinder 1.5.4.jar` in the project directory. To also create platform-targeted packages, run `./gradlew --no-daemon -PcinderRelease platformJars`. Those JARs are written to `build/cinder-release/platform-jars/` with `-windows`, `-linux`, or `-macos` suffixes. Each includes both x64 and ARM64 native files for its selected OS. The unsuffixed JAR remains universal.
+
+The Fabric target is Minecraft 1.21.11 and Java 21. OS-specific update links are selected from matching GitHub release asset names; if no matching platform asset exists, the updater opens the release page.

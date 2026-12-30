@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.Locale;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.util.Util;
@@ -53,6 +54,9 @@ public final class CinderUpdates {
     private static String currentVersion = "";
     private static String latestVersion = "";
     private static String releasePage = RELEASES_PAGE;
+    private static String selectedDownloadUrl = "";
+    private static String selectedAssetName = "";
+    private static String selectedPlatform = "";
     private static String changelog = "";
     private static String lastNotified = "";
     private static String seenVersion = "";
@@ -63,6 +67,7 @@ public final class CinderUpdates {
 
     /** Version plus release-notes body from one API response. */
     private record ReleaseInfo(String version, String body) {}
+    record PlatformAsset(String name, String url) {}
 
     private CinderUpdates() {}
 
@@ -139,10 +144,15 @@ public final class CinderUpdates {
                 if (!optionalText(payload, "html_url").isBlank()) releasePage = optionalText(payload, "html_url");
                 String version = (tag.isBlank() ? name : tag);
                 String body = changelogText(optionalText(payload, "body"));
+                String normalizedVersion = version.startsWith("v") || version.startsWith("V")
+                    ? version.substring(1) : version;
+                PlatformAsset asset = findPlatformAsset(payload, normalizedVersion, System.getProperty("os.name", ""));
                 synchronized (CinderUpdates.class) {
-                    latestVersion = version.startsWith("v") || version.startsWith("V")
-                        ? version.substring(1) : version;
+                    latestVersion = normalizedVersion;
                     changelog = body;
+                    selectedPlatform = platformKey(System.getProperty("os.name", ""));
+                    selectedAssetName = asset == null ? "" : asset.name();
+                    selectedDownloadUrl = asset == null ? "" : asset.url();
                     lastCheckMillis = System.currentTimeMillis();
                     saveCache();
                 }
@@ -175,6 +185,37 @@ public final class CinderUpdates {
     private static String optionalText(JsonObject payload, String key) {
         JsonElement element = payload.get(key);
         return element != null && element.isJsonPrimitive() ? element.getAsString() : "";
+    }
+
+    public static String platformKey(String osName) {
+        String os = osName == null ? "" : osName.toLowerCase(Locale.ROOT);
+        if (os.contains("win")) return "windows";
+        if (os.contains("mac") || os.contains("darwin")) return "macos";
+        if (os.contains("linux")) return "linux";
+        return "universal";
+    }
+
+    static PlatformAsset findPlatformAsset(JsonObject release, String version, String osName) {
+        String platform = platformKey(osName);
+        if (platform.equals("universal")) return null;
+        JsonElement assetsElement = release.get("assets");
+        if (assetsElement == null || !assetsElement.isJsonArray()) return null;
+        String expectedName = "Cinder-Fabric-1.21.11-" + version + "-" + platform + ".jar";
+        for (JsonElement item : assetsElement.getAsJsonArray()) {
+            if (!item.isJsonObject()) continue;
+            JsonObject asset = item.getAsJsonObject();
+            if (!optionalText(asset, "name").equals(expectedName)) continue;
+            String url = optionalText(asset, "browser_download_url");
+            try {
+                URI uri = URI.create(url);
+                if (!"https".equalsIgnoreCase(uri.getScheme()) || !"github.com".equalsIgnoreCase(uri.getHost())
+                    || !uri.getPath().startsWith("/itsfyze/cinder-client/releases/download/")) return null;
+            } catch (IllegalArgumentException invalid) {
+                return null;
+            }
+            return new PlatformAsset(expectedName, url);
+        }
+        return null;
     }
 
     /**
@@ -264,6 +305,17 @@ public final class CinderUpdates {
     public static synchronized String currentVersion() { return currentVersion; }
     public static synchronized String latestVersion() { return latestVersion; }
     public static synchronized String releasePage() { return releasePage; }
+    public static synchronized String platformLabel() {
+        return switch (platformKey(System.getProperty("os.name", ""))) {
+            case "windows" -> "Windows";
+            case "macos" -> "macOS";
+            case "linux" -> "Linux";
+            default -> "this platform";
+        };
+    }
+    public static synchronized String downloadActionLabel() {
+        return selectedDownloadUrl.isBlank() ? "Open release page" : platformLabel() + " JAR";
+    }
     /** Cached release-notes text for the latest release; empty until a check succeeds. */
     public static synchronized String changelog() { return changelog; }
 
@@ -303,10 +355,10 @@ public final class CinderUpdates {
         saveCache();
     }
 
-    /** Open the current release page in the system browser; nothing else is ever opened. */
+    /** Open the matching platform JAR when published, otherwise open the release page. */
     public static synchronized void openReleasePage() {
         MinecraftClient client = MinecraftClient.getInstance();
-        String page = releasePage;
+        String page = selectedDownloadUrl.isBlank() ? releasePage : selectedDownloadUrl;
         client.execute(() -> {
             try {
                 Util.getOperatingSystem().open(URI.create(page));
@@ -332,6 +384,15 @@ public final class CinderUpdates {
             lastNotified = optionalText(payload, "lastNotified");
             seenVersion = optionalText(payload, "seenVersion");
             changelog = optionalText(payload, "changelog");
+            String cachedPlatform = optionalText(payload, "downloadPlatform");
+            String cachedUrl = optionalText(payload, "selectedDownloadUrl");
+            String cachedAsset = optionalText(payload, "selectedAssetName");
+            if (cachedPlatform.equals(platformKey(System.getProperty("os.name", "")))
+                && findPlatformAssetUrlIsSafe(cachedAsset, cachedUrl)) {
+                selectedPlatform = cachedPlatform;
+                selectedAssetName = cachedAsset;
+                selectedDownloadUrl = cachedUrl;
+            }
             lastCheckMillis = payload.has("lastCheckMillis") && payload.get("lastCheckMillis").isJsonPrimitive()
                 ? payload.get("lastCheckMillis").getAsLong() : 0L;
             if (payload.has("automatic") && payload.get("automatic").isJsonPrimitive())
@@ -349,6 +410,9 @@ public final class CinderUpdates {
             payload.addProperty("lastNotified", lastNotified);
             payload.addProperty("seenVersion", seenVersion);
             payload.addProperty("changelog", changelog);
+            payload.addProperty("downloadPlatform", platformKey(System.getProperty("os.name", "")));
+            payload.addProperty("selectedAssetName", selectedAssetName);
+            payload.addProperty("selectedDownloadUrl", selectedDownloadUrl);
             payload.addProperty("lastCheckMillis", lastCheckMillis);
             payload.addProperty("automatic", automatic);
             Path temp = Files.createTempFile(file.getParent(), ".cinder-updates-", ".tmp");
@@ -360,6 +424,18 @@ public final class CinderUpdates {
             }
         } catch (Exception failure) {
             LOGGER.info("Could not save the Cinder update cache");
+        }
+    }
+
+    private static boolean findPlatformAssetUrlIsSafe(String assetName, String url) {
+        if (assetName.isBlank() || url.isBlank()) return false;
+        try {
+            URI uri = URI.create(url);
+            return "https".equalsIgnoreCase(uri.getScheme()) && "github.com".equalsIgnoreCase(uri.getHost())
+                && uri.getPath().startsWith("/itsfyze/cinder-client/releases/download/")
+                && assetName.startsWith("Cinder-Fabric-1.21.11-") && assetName.endsWith(".jar");
+        } catch (IllegalArgumentException invalid) {
+            return false;
         }
     }
 }
